@@ -108,6 +108,9 @@ class MLAComponentSource(NamedTuple):
     def prepare_transfer_indices(self):
         return self.pool.prepare_transfer_indices
 
+    def make_host_to_device_layer_loader(self):
+        return self.load_to_device_per_layer_physical
+
     def load_to_device_per_layer_physical(
         self,
         device_pool,

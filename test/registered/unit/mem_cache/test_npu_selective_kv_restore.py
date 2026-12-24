@@ -61,6 +61,20 @@ class TestSelectiveKVRestore(CustomTestCase):
         self.events.append(("copy", host.tolist(), device.tolist(), list(layers)))
         return len(host) * len(layers) * 8
 
+    def test_component_loader_binds_the_submitted_component(self):
+        from sglang.srt.mem_cache.pool_host import mla
+
+        pool = Mock()
+        host, device = torch.tensor([128]), torch.tensor([256])
+        with patch.object(mla, "TransferDirection", create=True) as direction:
+            for component in ("index", "main"):
+                source = mla.MLAComponentSource(pool, component)
+                load = source.make_host_to_device_layer_loader()
+                load(None, host, device, 0, "kernel_ascend", is_draft=False)
+                pool._transfer_selective_pool_pages.assert_called_with(
+                    host, device, direction.H2D, component
+                )
+
     def restore_group(self, state, layer, topk):
         restore_module.restore_selected_main_kv(
             layer,
