@@ -3071,26 +3071,15 @@ class UnifiedRadixCache(BasePrefixCache):
         aux_xfers = [x for xfers in comp_xfers.values() for x in xfers]
         aux_xfers.extend(sidecar_xfers)
         if selective_hit_length and not aux_xfers:
-            from sglang.srt.hardware_backend.npu.attention.selective_kv_restore import (
-                SelectiveKVRestore,
-            )
-
-            def release_host():
-                self.dec_host_lock_ref(node_id, host_anchor_params)
-                self.ongoing_selective_restores.remove(restore)
-
             try:
-                restore = SelectiveKVRestore.try_start(
-                    self, req, kv_xfer.host_indices, selective_hit_length, release_host
+                started = self._try_selective_restore(
+                    req, kv_xfer, selective_hit_length, node_id, host_anchor_params
                 )
-            except Exception:
+            except BaseException:
                 self.dec_host_lock_ref(node_id, host_anchor_params)
                 self.dec_lock_ref(node_id, ancestor_lock_params)
                 raise
-            if restore is not None:
-                # The request retains the existing host pin until its last copy.
-                self.ongoing_selective_restores.add(restore)
-                req.selective_kv_restore = restore
+            if started:
                 self.dec_lock_ref(node_id, ancestor_lock_params)
                 return True
 
@@ -3125,6 +3114,44 @@ class UnifiedRadixCache(BasePrefixCache):
         else:
             self.ongoing_load_back[node_id] = receipt
 
+        return True
+
+    def _try_selective_restore(
+        self,
+        req: Req,
+        kv_xfer: PoolTransfer,
+        hit_length: int,
+        anchor: NodeId,
+        anchor_pin: DecLockRefParams,
+    ) -> bool:
+        from sglang.srt.hardware_backend.npu.attention.selective_kv_restore import (
+            SelectiveKVRestore,
+        )
+
+        # Unlike commit_load_back(), a private restore doesn't mark its
+        # sources pending. A concurrent ordinary load can make any ancestor
+        # a reclaimable write-back duplicate. Tree receipts survive splits.
+        pins = ExitStack()
+        restore = None
+        try:
+            if self.is_write_back:
+                for node in kv_xfer.nodes_to_load:
+                    if node != anchor:
+                        pin = self.inc_host_lock_ref(node).to_dec_params()
+                        pins.callback(self.dec_host_lock_ref, node, pin)
+            restore = SelectiveKVRestore.try_start(
+                self, req, kv_xfer.host_indices, hit_length, pins.close
+            )
+        finally:
+            if restore is None:
+                # The caller still owns the anchor on fallback or failure.
+                pins.close()
+        if restore is None:
+            return False
+        self.ongoing_selective_restores.add(restore)
+        pins.callback(self.ongoing_selective_restores.remove, restore)
+        pins.callback(self.dec_host_lock_ref, anchor, anchor_pin)
+        req.selective_kv_restore = restore
         return True
 
     def _commit_load_back(

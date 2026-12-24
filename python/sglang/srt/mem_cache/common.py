@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 from array import array
+from contextlib import ExitStack
 from typing import TYPE_CHECKING, Any, NamedTuple, Optional, cast
 
 import numpy as np
@@ -371,9 +372,6 @@ def backup_kv_cache(
         device = token_to_kv_pool_allocator.get_kvcache().device
         torch.get_device_module(device).synchronize(device)
         return True
-    if req.selective_kv_restore is not None:
-        req.selective_kv_restore.materialize()
-        req.selective_kv_restore = None
     if backend == "cpu_tensor":
         req.offload_kv_cache(req_to_token_pool, token_to_kv_pool_allocator)
         return True
@@ -441,6 +439,33 @@ def discard_kv_cache_backup(req: Req, tree_cache: BasePrefixCache) -> None:
     if backup.host_indices is not None:
         cast("UnifiedRadixCache", tree_cache).discard_kv_cache_backup(backup)
     req.kv.retraction_backup = None
+
+
+def _discard_partial_restore(req: Req) -> None:
+    # The request row owns the slots, but partial KV must never be published.
+    req.skip_radix_cache_insert = True
+    req.selective_kv_restore.release()
+    req.selective_kv_restore = None
+
+
+def materialize_selective_kv_restores(reqs: list[Req]) -> None:
+    """Queue each request's missing rows before draining the batch."""
+    active = [req for req in reqs if req.selective_kv_restore is not None]
+    if not active:
+        return
+    try:
+        for req in active:
+            req.selective_kv_restore.enqueue_materialize()
+        for req in active:
+            req.selective_kv_restore.finish_materialize()
+            req.selective_kv_restore = None
+    except BaseException:
+        # Drain the rest of the batch even if one of the releases fails.
+        with ExitStack() as cleanup:
+            for req in active:
+                if req.selective_kv_restore is not None:
+                    cleanup.callback(_discard_partial_restore, req)
+        raise
 
 
 def discard_unadmitted_restore(req: Req, tree_cache: BasePrefixCache) -> None:

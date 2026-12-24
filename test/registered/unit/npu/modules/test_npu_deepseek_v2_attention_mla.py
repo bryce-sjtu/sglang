@@ -117,6 +117,7 @@ def _forward_batch(**attrs) -> Any:
         forward_mode=SimpleNamespace(is_extend_or_draft_extend_or_mixed=lambda: False),
         out_cache_loc=torch.arange(_TOKENS, dtype=torch.int64),
         attn_dcp_metadata=None,
+        selective_kv_restores=None,
     )
     for key, value in attrs.items():
         setattr(batch, key, value)
@@ -569,7 +570,7 @@ class TestForwardMlaCore(CustomTestCase):
 
 
 class TestForwardDsaPrepare(CustomTestCase):
-    def _run(self, m, prev_topk: Any = None):
+    def _run(self, m, prev_topk: Any = None, projection=None, **batch):
         with (
             patch.object(mod, "get_dsa_token_shard_plan", return_value=None),
             patch.object(mod, "is_mla_preprocess_enabled", return_value=False),
@@ -577,9 +578,7 @@ class TestForwardDsaPrepare(CustomTestCase):
             patch.object(
                 mod,
                 "batch_matmul_transpose",
-                MagicMock(
-                    side_effect=lambda q, w, **kw: _zeros(_TOKENS, _HEADS, _KV_LORA)
-                ),
+                projection or (lambda q, w, **kw: _zeros(_TOKENS, _HEADS, _KV_LORA)),
             ),
             patch.object(
                 mod.forward_context,
@@ -597,7 +596,7 @@ class TestForwardDsaPrepare(CustomTestCase):
                 m,
                 positions=torch.arange(_TOKENS),
                 hidden_states=_zeros(_TOKENS, 8),
-                forward_batch=_forward_batch(),
+                forward_batch=_forward_batch(**batch),
                 zero_allocator="zero",
                 input_on_attn_tp_slices=False,
                 prev_topk_indices=prev_topk,
@@ -629,6 +628,44 @@ class TestForwardDsaPrepare(CustomTestCase):
         self.assertEqual(zero_allocator, "zero")
         self.assertFalse(mla_preprocess_used)
         m.indexer.assert_called_once()
+
+    def test_selective_prefill_queues_kv_before_query_projection(self):
+        events = []
+        state = SimpleNamespace(
+            prefix_start=0,
+            host_rows=torch.arange(2),
+            materialized=False,
+            wait_for_index=lambda: events.append("wait index"),
+            prefetch_layer=lambda layer, mask: events.append(
+                ("submit", layer, mask.tolist())
+            ),
+            wait_for_layer=lambda: events.append("wait rows"),
+        )
+
+        def indexer(*args):
+            events.append("indexer")
+            return torch.tensor([[0], [0]])
+
+        def project(*args, **kwargs):
+            events.append("project")
+            return _zeros(_TOKENS, _HEADS, _KV_LORA)
+
+        self._run(
+            _module(indexer=indexer),
+            selective_kv_restores=[state],
+            extend_seq_lens_cpu=[2],
+            projection=project,
+        )
+        self.assertEqual(
+            events,
+            [
+                "wait index",
+                "indexer",
+                ("submit", 0, [True, False]),
+                "project",
+                "wait rows",
+            ],
+        )
 
     def test_skip_topk_reuses_previous_indices(self):
         m = _module(skip_topk=True)
@@ -771,7 +808,7 @@ class TestDcpGatherExtendKv(CustomTestCase):
 
 
 class TestForwardDsaCore(CustomTestCase):
-    def _run(self, m, *, gathers_kv=False, topk: Any = "topk"):
+    def _run(self, m, *, gathers_kv=False, topk: Any = "topk", restores=None):
         metadata = SimpleNamespace()
 
         def _run_attention(*args, **kwargs):
@@ -805,12 +842,25 @@ class TestForwardDsaCore(CustomTestCase):
                 q_nope_out=_zeros(_TOKENS, _HEADS, _KV_LORA),
                 k_nope=_zeros(_TOKENS, 1, _KV_LORA),
                 topk_indices=topk,
-                forward_batch=_forward_batch(attn_dcp_metadata=metadata),
+                forward_batch=_forward_batch(
+                    attn_dcp_metadata=metadata, selective_kv_restores=restores
+                ),
                 zero_allocator="zero",
                 positions=torch.arange(_TOKENS),
                 mla_preprocess_used=False,
             )
         return result, metadata, gather
+
+    def test_shared_layer_prefetch_starts_after_attention_output(self):
+        m = _module(next_skip_topk=True)
+        submitted = []
+        state = SimpleNamespace(
+            prefetch_layer=lambda layer: submitted.append(
+                (layer, m.o_proj.last_input is not None)
+            )
+        )
+        self._run(m, restores=[None, state])
+        self.assertEqual(submitted, [(1, True)])
 
     def test_returns_projection_without_next_topk(self):
         result, _, gather = self._run(_module())

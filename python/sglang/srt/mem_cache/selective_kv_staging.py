@@ -68,14 +68,15 @@ class SelectiveKVStaging:
                     values = self.rows[row_slot, :n].to(
                         self.device.device, non_blocking=True
                     )
-                    self.device[layer].view(torch.uint8).view(-1, width).index_copy_(
-                        0, indices, values
-                    )
-                    copied += n * width
                 finally:
-                    # Also fence a partially submitted layer before buffer reuse.
+                    # Only H2D reads the pinned slot. CPU gather can reuse it
+                    # while the device scatters from its own temporary tensor.
                     if row_done is not None:
                         row_done.record()
+                self.device[layer].view(torch.uint8).view(-1, width).index_copy_(
+                    0, indices, values
+                )
+                copied += n * width
         return copied
 
     def close(self):

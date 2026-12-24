@@ -5,9 +5,11 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import torch
+
 from sglang.srt.hardware_backend.npu.attention import (
     selective_kv_restore as restore_module,
 )
+from sglang.srt.mem_cache.common import materialize_selective_kv_restores
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -24,7 +26,8 @@ class TestSelectiveKVRestore(CustomTestCase):
         self.controller = SimpleNamespace(
             mem_pool_host=SimpleNamespace(anchor_entry=entry),
             l2_transfer_engine=SimpleNamespace(
-                submit_host_to_device=self.load_component
+                host_to_device_stream=torch.cpu.Stream(),
+                submit_host_to_device=self.load_component,
             ),
         )
         events = patch.object(
@@ -80,106 +83,85 @@ class TestSelectiveKVRestore(CustomTestCase):
             release_host=lambda: self.events.append(("release", tag)),
         )
 
-    def test_load_back_transfers_hands_the_host_lock_to_the_request(self):
-        from sglang.srt.mem_cache.allocator import TokenToKVPoolAllocator
-        from sglang.srt.mem_cache.base_prefix_cache import InitLoadBackParams
+    def test_private_restore_pins_all_sources_until_the_last_read(self):
+        from array import array
+
+        from sglang.srt.environ import envs
+        from sglang.srt.mem_cache.base_prefix_cache import (
+            InitLoadBackParams,
+            InsertParams,
+        )
         from sglang.srt.mem_cache.cache_init_params import CacheInitParams
         from sglang.srt.mem_cache.common import discard_unadmitted_restore
-        from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool, ReqToTokenPool
+        from sglang.srt.mem_cache.radix_cache import RadixKey
         from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
         from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
         from sglang.test.tree_slots import tree_slots_of
 
-        # Exercise native admission and capacity checking with a four-row FULL hit.
-        kv_pool = MHATokenToKVPool(
-            size=8,
-            page_size=2,
-            dtype=torch.float16,
-            head_num=1,
-            head_dim=8,
-            layer_num=1,
-            device="cpu",
-            enable_memory_saver=False,
-        )
-        allocator = TokenToKVPoolAllocator(
-            size=8,
-            dtype=torch.float16,
-            device="cpu",
-            kvcache=kv_pool,
-            need_sort=False,
-        )
-        req_pool = ReqToTokenPool(
-            size=2, row_width=8, device="cpu", enable_memory_saver=False
-        )
+        full = ComponentType.FULL
         cache = UnifiedRadixCache(
             CacheInitParams(
                 disable=False,
-                req_to_token_pool=req_pool,
-                token_to_kv_pool_allocator=allocator,
+                req_to_token_pool=None,
+                token_to_kv_pool_allocator=None,
                 page_size=2,
-                tree_slots=tree_slots_of((ComponentType.FULL,)),
+                tree_slots=tree_slots_of((full,)),
+                tree_core_backend="python",
             )
         )
         cache.cache_controller = self.controller
-        cache.linker = cache.buffer_pipeline = None
         cache.load_back_threshold = 2
-        cache._components_tuple = ()
-        cache.selective_restore_groups = {0: range(3)}
-        cache.ongoing_selective_restores = set()
-        cache.queued_backups = cache.ongoing_write_through = (
-            cache.ongoing_load_back
-        ) = {}
-        cache.ongoing_backup = cache.ongoing_prefetch = {}
-        cache.slot_id = lambda _: "full"
-        cache._build_sidecar_transfers = lambda *args: []
-        cache._mamba_host_only_checkpoint = lambda: False
+        cache.selective_restore_groups = {0: range(1)}
+        cache.is_write_back = True
         slots = torch.arange(4)
-        cache.token_to_kv_pool_allocator = SimpleNamespace(
+        allocator = cache.token_to_kv_pool_allocator = SimpleNamespace(
             pools_share_memory=False,
-            owner_available_size=lambda: 4,
+            hands_out_virtual_ids=False,
+            owner_available_size=lambda: 8,
             alloc=Mock(return_value=slots),
             free=Mock(),
         )
-        cache.tree_core = SimpleNamespace(
-            enable_storage=False,
-            page_size=2,
-            is_full_device_evicted=lambda node: True,
-            build_load_back_spec=Mock(
-                return_value=(SimpleNamespace(host_indices=slots), {})
-            ),
-        )
-        cache.inc_lock_ref = cache.inc_host_lock_ref = Mock(
-            return_value=SimpleNamespace(delta=0, to_dec_params=lambda: "pin")
-        )
-        cache.dec_lock_ref, cache.dec_host_lock_ref = Mock(), Mock()
+        core = cache.tree_core
+        core.set_hicache_enabled()
+
+        def drain(result):
+            self.assertFalse(result.cache_actions)
+            result.device_frees.clear()
+            freed = result.host_frees.pop(full, [])
+            return torch.cat(freed).tolist() if freed else []
+
+        # Two host-only nodes, each contributing a page to A's private load.
+        nodes = []
+        for length in (2, 4):
+            step = core.begin_insert(
+                InsertParams(
+                    key=RadixKey(array("q", range(length))),
+                    value=torch.arange(2, 2 + length),
+                )
+            )
+            while step.result is None:
+                step = core.resume_insert()
+            core.end_insert()
+            nodes.append(step.result.last_device_node)
+        parent, child = nodes
+        for node in nodes:
+            rows, _ = core.build_backup_spec(node)
+            core.commit_backup(node, rows + 10, {})
+            core.mark_write_through_pending([node], node)
+            core.finish_write_through([node], node)
+        for node in reversed(nodes):
+            drain(core.demote(node))
+
         req = SimpleNamespace(
-            kv=SimpleNamespace(holds_kv=False),
-            rid="req",
-            last_node=1,
-            prefix_len=2,
+            kv=SimpleNamespace(holds_kv=False, mamba_pool_idx=None),
+            rid="A",
+            last_node=core.root_node.id,
+            prefix_len=0,
             skip_radix_cache_insert=False,
             session=None,
             selective_kv_restore=None,
         )
-        params = InitLoadBackParams(2, 4, req=req, allow_selective=True)
-
-        self.assertEqual(cache.init_load_back(params), (4, req.last_node))
-        cache.tree_core.build_load_back_spec.assert_called_once()
-        cache.dec_lock_ref.assert_called_once_with(2, "pin")
-        cache.dec_host_lock_ref.assert_not_called()
-        self.assertTrue(cache.load_back_is_cache_owned())
-        self.assertTrue(cache.transfers_in_flight())
-        req.host_loaded_length = 4
-        req.prefix_len += req.host_loaded_length
-        discard_unadmitted_restore(req, cache)
-        discard_unadmitted_restore(req, cache)
-        self.assertIsNone(req.selective_kv_restore)
-        self.assertEqual((req.prefix_len, req.host_loaded_length), (2, 0))
-        cache.token_to_kv_pool_allocator.free.assert_called_once_with(slots)
-        self.assertFalse(cache.transfers_in_flight())
-        cache.dec_host_lock_ref.assert_called_once_with(2, "pin")
-
-        cache.token_to_kv_pool_allocator.free.reset_mock()
+        params = InitLoadBackParams(child, 4, req=req, allow_selective=True)
         with (
             patch.object(
                 self.controller.l2_transfer_engine,
@@ -189,10 +171,35 @@ class TestSelectiveKVRestore(CustomTestCase):
             self.assertRaisesRegex(RuntimeError, "transfer failed"),
         ):
             cache.init_load_back(params)
-        cache.token_to_kv_pool_allocator.free.assert_called_once_with(slots)
-        self.assertIsNone(req.selective_kv_restore)
-        self.assertEqual(cache.dec_lock_ref.call_count, 2)
-        self.assertEqual(cache.dec_host_lock_ref.call_count, 2)
+        allocator.free.assert_called_once_with(slots)
+        self.assertFalse(cache.transfers_in_flight())
+        allocator.free.reset_mock()
+        self.assertEqual(cache.init_load_back(params), (4, req.last_node))
+        req.host_loaded_length = req.prefix_len = 4
+        discard_unadmitted_restore(req, cache)
+        discard_unadmitted_restore(req, cache)
+        allocator.free.assert_called_once_with(slots)
+        self.assertEqual((req.prefix_len, req.host_loaded_length), (0, 0))
+
+        self.assertEqual(cache.init_load_back(params), (4, req.last_node))
+        self.assertTrue(cache.transfers_in_flight())
+        state = req.selective_kv_restore
+        self.restore_group(state, 0, torch.tensor([[0, 2]]))
+        # B loads the parent normally. Its ACK makes the duplicate a candidate
+        # for reclaim even though A's leaf remains pinned.
+        self.controller.load = Mock(return_value=torch.arange(6, 8))
+        self.controller.ack_load_queue = [
+            SimpleNamespace(finish_event=Mock(), node_ids=[parent])
+        ]
+        self.assertTrue(cache.load_back(parent))
+        cache.loading_check(finish_count=1)
+        with envs.SGLANG_HICACHE_SKIP_HOST_DUPLICATE_RECLAIM.override(False):
+            self.assertEqual(drain(core.drive_host_eviction(full, 4)), [])
+            materialize_selective_kv_restores([req])
+            self.assertFalse(cache.transfers_in_flight())
+            self.assertCountEqual(
+                drain(core.drive_host_eviction(full, 4)), state.host_rows.tolist()
+            )
 
     def test_anchor_groups_cover_shared_index_spans(self):
         groups = restore_module.anchor_groups(7, lambda i: i not in {0, 2, 5})
@@ -269,10 +276,15 @@ class TestSelectiveKVRestore(CustomTestCase):
         self.assertEqual(
             copies,
             [
-                ("copy", [11, 13], [100, 102], [0, 1]),
-                ("copy", [12, 14], [201, 203], [0, 1]),
+                ("copy", [11, 13], [100, 102], [0]),
+                ("copy", [12, 14], [201, 203], [0]),
             ],
         )
+        for state in (first, second):
+            state.wait_for_layer()
+            state.prefetch_layer(1)
+        self.assertIn(("copy", [11, 13], [100, 102], [1]), self.events)
+        self.assertIn(("copy", [12, 14], [201, 203], [1]), self.events)
         restore_module.restore_selected_main_kv(2, topk, batch)
         self.assertIn(("copy", [11, 13], [100, 102], [2]), self.events)
         first.release()
@@ -313,11 +325,53 @@ class TestSelectiveKVRestore(CustomTestCase):
                 restore_module.restore_selected_main_kv(0, torch.tensor(topk), batch)
                 self.assertEqual(
                     [e for e in self.events if e[0] == "copy"],
-                    [("copy", [row], [slot], [0, 1]) for row, slot in expected],
+                    [("copy", [row], [slot], [0]) for row, slot in expected],
                 )
                 for state in states:
                     self.assertFalse(state.materialized)
                     state.release()
+
+    def test_lookahead_fences_the_consumer_and_drains_before_fallback(self):
+        state = self.state([100, 101, 102, 103], "req", groups={0: range(3)})
+        caller = torch.cpu.current_stream()
+        h2d = self.controller.l2_transfer_engine.host_to_device_stream
+
+        def copy(host, device, layers):
+            self.assertIs(torch.cpu.current_stream(), h2d)
+            if layers.start == 2:
+                raise RuntimeError("scatter failed")
+            return self.copy_group(host, device, layers)
+
+        self.host_pool.load_main_rows_for_layers = copy
+        self.restore_group(state, 0, torch.tensor([[4, 6]]))
+        state.wait_for_layer()
+        state.prefetch_layer(1)
+        self.assertIs(torch.cpu.current_stream(), caller)
+        state.wait_for_layer()
+        self.assertEqual(
+            self.events[1:],
+            [
+                ("copy", [11, 13], [100, 102], [0]),
+                ("row", "record"),
+                ("row", "wait"),
+                ("copy", [11, 13], [100, 102], [1]),
+                ("row", "record"),
+                ("row", "wait"),
+            ],
+        )
+        with self.assertLogs(restore_module.logger, level="ERROR"):
+            state.prefetch_layer(2)
+        self.assertIs(torch.cpu.current_stream(), caller)
+        self.assertTrue(state.materialized)
+        self.assertEqual(
+            self.events[-4:],
+            [
+                ("row", "sync"),
+                ("main", [11, 12, 13, 14], [100, 101, 102, 103]),
+                ("main", "sync"),
+                ("release", "req"),
+            ],
+        )
 
     def test_batch_queues_before_sync_and_releases_all_on_failure(self):
         for failure in (None, "enqueue_materialize", "finish_materialize"):
@@ -339,10 +393,10 @@ class TestSelectiveKVRestore(CustomTestCase):
                         ),
                         self.assertRaisesRegex(RuntimeError, "copy failed"),
                     ):
-                        restore_module.materialize_selective_kv_restores(reqs)
+                        materialize_selective_kv_restores(reqs)
                 else:
-                    restore_module.materialize_selective_kv_restores(reqs)
-                    first_sync = self.events.index(("index", "sync"))
+                    materialize_selective_kv_restores(reqs)
+                    first_sync = self.events.index(("row", "sync"))
                     self.assertIn(
                         ("copy", [11, 12, 13, 14], [300, 301, 302, 303], [2]),
                         self.events[:first_sync],
@@ -376,6 +430,7 @@ class TestSelectiveKVRestore(CustomTestCase):
             return_value=(start, self.event("row"), True),
         ):
             self.restore_group(state, 0, torch.tensor([[4, 4]]))
+            state.prefetch_layer(1)
             state.release()
             state.release()
         metrics.increment_load_back_num_tokens.assert_called_once_with(
@@ -385,7 +440,7 @@ class TestSelectiveKVRestore(CustomTestCase):
         metrics.increment_load_back_num_bytes.assert_called_once_with(
             4 * (8 + 4) + 2 * 8
         )
-        metrics.observe_load_back_duration.assert_called_once_with(0.002)
+        metrics.observe_load_back_duration.assert_called_once_with(0.004)
 
     def test_partial_pages_skip_checkpoint_and_are_freed_after_host_release(self):
         from sglang.srt.mem_cache import common
@@ -462,22 +517,6 @@ class TestSelectiveKVRestore(CustomTestCase):
             self.events.index(("row", "sync")), self.events.index(("release", "req"))
         )
         self.assertEqual(self.events[-1], "released")
-
-    def test_retraction_materializes_before_backing_up_request_pages(self):
-        from sglang.srt.mem_cache import common
-
-        state = self.state([100, 101, 102, 103], "req")
-        req = SimpleNamespace(selective_kv_restore=state)
-        saved = []
-        req.offload_kv_cache = lambda *args: saved.append(state.materialized)
-        with patch.object(common, "retraction_needs_rebootstrap", return_value=False):
-            self.assertTrue(
-                common.backup_kv_cache(
-                    req, None, None, SimpleNamespace(state=None), "cpu_tensor"
-                )
-            )
-        self.assertEqual(saved, [True])
-        self.assertIsNone(req.selective_kv_restore)
 
 
 if __name__ == "__main__":

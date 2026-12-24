@@ -423,6 +423,7 @@ def forward_dsa_prepare_npu(
     prev_topk_indices: torch.Tensor = None,
 ):
     dynamic_scale = None
+    restores = forward_batch.selective_kv_restores
     # Resolved here so the core can read the cached plan back.
     get_dsa_token_shard_plan(forward_batch)
     mla_preprocess_used = (
@@ -513,7 +514,8 @@ def forward_dsa_prepare_npu(
 
         q_nope, q_pe = q.split([m.qk_nope_head_dim, m.qk_rope_head_dim], dim=-1)
 
-        q_nope_out = batch_matmul_transpose(q_nope, m.w_kc, impl="torch_npu")
+        if restores is None:
+            q_nope_out = batch_matmul_transpose(q_nope, m.w_kc, impl="torch_npu")
 
         # NoPE layers (skip_rope=True, rotary_emb=None) skip rope entirely,
         # mirroring the None guard in forward_mla_prepare_npu.
@@ -542,6 +544,11 @@ def forward_dsa_prepare_npu(
 
     backend = get_mla_dcp_backend(forward_context.get_attn_backend())
     if not m.skip_topk or (m.is_nextn and prev_topk_indices is None):
+        # The first indexer is the first reader of restored index-K.
+        if restores is not None and m.layer_id == 0:
+            for state in restores:
+                if state is not None:
+                    state.wait_for_index()
         topk_indices = m.indexer(
             hidden_states,
             q_lora,
@@ -551,7 +558,8 @@ def forward_dsa_prepare_npu(
             input_on_attn_tp_slices,
             dynamic_scale,
         )
-        restore_selected_main_kv(m.layer_id, topk_indices, forward_batch)
+        if restores is not None:
+            restore_selected_main_kv(m.layer_id, topk_indices, forward_batch)
         # DSA layers that skip the indexer reuse ``prev_topk_indices``. Remap
         # only when a fresh global top-k is produced so shared-index layers do
         # not repeat the same DCP partitioning work.
@@ -564,6 +572,15 @@ def forward_dsa_prepare_npu(
             )
     else:
         topk_indices = prev_topk_indices
+
+    if restores is not None:
+        # The query projection is independent of the selected prefix rows.
+        # Let it run while H2D and scatter complete, then fence attention.
+        if not mla_preprocess_used:
+            q_nope_out = batch_matmul_transpose(q_nope, m.w_kc, impl="torch_npu")
+        for state in restores:
+            if state is not None:
+                state.wait_for_layer()
 
     if backend.uses_dcp_partial_attention(forward_batch):
         q_nope_out, q_pe = dcp_comm.all_gather_q_for_mla_decode(q_nope_out, q_pe)
@@ -833,8 +850,13 @@ def forward_dsa_core_npu(
     output, _ = m.o_proj(attn_bmm_output)
     if not m.next_skip_topk:
         return output, None
-    else:
-        return output, topk_indices
+    # Attention and the output projection are queued. The next shared
+    # layer's private prefix can now be filled alongside them and the MLP.
+    if forward_batch.selective_kv_restores is not None:
+        for state in forward_batch.selective_kv_restores:
+            if state is not None:
+                state.prefetch_layer(m.layer_id + 1)
+    return output, topk_indices
 
 
 def npu_mla_preprocess(

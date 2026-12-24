@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import logging
-from typing import Optional, Sequence
+from typing import Literal, NamedTuple, Optional, Sequence
 
 import msgspec
 import torch
@@ -98,6 +98,31 @@ class MLAHostAllocation(msgspec.Struct, frozen=True, kw_only=True):
     packed_fp8: bool = False
 
 
+class MLAComponentSource(NamedTuple):
+    """Restrict an L2 submission to one whole-page MLA component."""
+
+    pool: MLATokenToKVPoolHost
+    component: Literal["index", "main"]
+
+    @property
+    def prepare_transfer_indices(self):
+        return self.pool.prepare_transfer_indices
+
+    def load_to_device_per_layer_physical(
+        self,
+        device_pool,
+        host_indices,
+        device_indices,
+        layer_id,
+        io_backend,
+        *,
+        is_draft=False,
+    ):
+        self.pool._transfer_selective_pool_pages(
+            host_indices, device_indices, TransferDirection.H2D, self.component
+        )
+
+
 class MLATokenToKVPoolHost(HiSparseHostPoolMixin, HostKVCache):
     """Host mirror built by the assembler or HiSparse from captured MLA buffers.
 
@@ -105,7 +130,7 @@ class MLATokenToKVPoolHost(HiSparseHostPoolMixin, HostKVCache):
     the shared HostKVCache signature but use the captured tensors and slot map.
     """
 
-    selective_full_page_sdma = False
+    _selective_staging = None
 
     def __init__(
         self,
@@ -807,7 +832,7 @@ class MLATokenToKVPoolHost(HiSparseHostPoolMixin, HostKVCache):
             else:
                 raise ValueError(f"Unsupported layout: {self.layout}")
         elif io_backend == "kernel_ascend":
-            if self.selective_full_page_sdma:
+            if self._selective_staging is not None:
                 # The first layer submits all layers on the same transfer stream.
                 if layer_id == 0:
                     self._transfer_selective_pool_pages(
@@ -841,46 +866,71 @@ class MLATokenToKVPoolHost(HiSparseHostPoolMixin, HostKVCache):
         else:
             raise ValueError(f"Unsupported IO backend: {io_backend}")
 
-    def _transfer_selective_pool_pages(self, host_indices, device_indices, direction):
+    def _transfer_selective_pool_pages(
+        self, host_indices, device_indices, direction, component="full"
+    ):
+        # Keep the complete page-first strides. For index-only SDMA the
+        # index occupies the K argument, with an empty V and optional scales.
         native = self._native_buffers
+        index_only = component == "index"
+        full = component == "full"
+        with_scales = component != "main"
         transfer_kv_dim_exchange(
             device_indices=device_indices,
             host_indices=host_indices,
-            device_k=native.k,
-            host_k=self.k_buffer,
-            device_v=native.v,
-            host_v=self.v_buffer,
-            device_index_k=native.index_k,
-            host_index_k=self.index_k_buffer,
-            device_index_k_scale=native.index_scales,
-            host_index_k_scale=self.index_k_scale_buffer,
+            device_k=native.index_k if index_only else native.k,
+            host_k=self.index_k_buffer if index_only else self.k_buffer,
+            device_v=native.index_k.new_empty(0) if index_only else native.v,
+            host_v=self.index_k_buffer.new_empty(0) if index_only else self.v_buffer,
+            device_index_k=native.index_k if full else None,
+            host_index_k=self.index_k_buffer if full else None,
+            device_index_k_scale=native.index_scales if with_scales else None,
+            host_index_k_scale=self.index_k_scale_buffer if with_scales else None,
             page_size=self.page_size,
             direction=direction,
         )
 
-    def load_main_rows_for_layers(self, host_rows, device_slots, layer_ids):
+    def enable_selective_restore(self, anchors):
         from sglang.srt.mem_cache.selective_kv_staging import SelectiveKVStaging
 
-        staging = getattr(self, "_selective_staging", None)
-        if staging is None:
-            if (
-                self.layout != "page_first_kv_split"
-                or self._native_buffers is None
-                or not self.k_buffer.is_contiguous()
-                or not self._native_buffers.k.is_contiguous()
-            ):
-                raise ValueError(
-                    "Selective KV staging requires contiguous page_first_kv_split buffers"
-                )
-            staging = self._selective_staging = SelectiveKVStaging(
-                self.k_buffer, self._native_buffers.k, self.page_size, self.layer_num
+        native = self._native_buffers
+        if (
+            native is None
+            or not self.pin_memory
+            or self.layout != "page_first_kv_split"
+            or not self.dsa_kv_cache_store_fp8  # Packed INT8 or FP8.
+            or self.dcp_size != 1
+            or self._layer_shard_enabled
+            or self.start_layer != 0
+            or self._target_layer_indices != tuple(range(self.layer_num))
+            or self.shared_allocation_domain is not None
+        ):
+            raise ValueError(
+                "Selective restore requires unsharded pinned page_first_kv_split "
+                "MLA with packed INT8 or FP8 rows"
             )
-        return staging.copy(host_rows, device_slots, layer_ids)
+        buffers = (native.k, self.k_buffer, native.index_k, self.index_k_buffer)
+        if (
+            native.v is None
+            or native.v.numel()
+            or any(buf is None or not buf.is_contiguous() for buf in buffers)
+            or native.index_k.shape[2] != self.page_size
+            or not set(anchors).issubset(native.index_layer_indices)
+        ):
+            raise ValueError(
+                "Selective restore requires contiguous packed KV and uncompressed "
+                "index-K for every top-k anchor"
+            )
+        self._selective_staging = SelectiveKVStaging(
+            self.k_buffer, native.k, self.page_size, self.layer_num
+        )
+
+    def load_main_rows_for_layers(self, host_rows, device_slots, layer_ids):
+        return self._selective_staging.copy(host_rows, device_slots, layer_ids)
 
     def destroy(self):
-        staging = getattr(self, "_selective_staging", None)
-        if staging is not None:
-            staging.close()
+        if self._selective_staging is not None:
+            self._selective_staging.close()
             self._selective_staging = None
         super().destroy()
 
@@ -1309,7 +1359,7 @@ class MLATokenToKVPoolHost(HiSparseHostPoolMixin, HostKVCache):
             else:
                 raise ValueError(f"Unsupported layout: {self.layout}")
         elif io_backend == "kernel_ascend":
-            if self.selective_full_page_sdma:
+            if self._selective_staging is not None:
                 self._transfer_selective_pool_pages(
                     host_indices, device_indices, TransferDirection.D2H
                 )

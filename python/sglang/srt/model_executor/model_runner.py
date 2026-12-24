@@ -2435,10 +2435,6 @@ class ModelRunner:
                 else forward_batch.forward_mode.is_cuda_graph
             )
             selective_restores = forward_batch.selective_kv_restores
-            if selective_restores is not None:
-                for restore in selective_restores:
-                    if restore is not None:
-                        restore.wait_for_index()
             can_run_graph = bool(
                 selective_restores is None
                 and mode_check()

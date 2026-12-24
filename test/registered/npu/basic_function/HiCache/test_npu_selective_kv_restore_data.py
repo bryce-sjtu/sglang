@@ -6,6 +6,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
+
 from sglang.srt.hardware_backend.npu.attention.selective_kv_restore import (
     SelectiveKVRestore,
     restore_selected_main_kv,
@@ -114,6 +115,7 @@ class SelectiveKVDataFixture:
             host_token_capacity=self.host_pages * ps,
             io_backend="kernel_ascend",
         )
+        pool.enable_selective_restore(self.groups)
         self.pool, self.native = pool, native
         host_k = host_bytes(pool.k_buffer.shape, 71, kv_dtype)
         host_index = host_bytes(pool.index_k_buffer.shape, 83, kv_dtype)
@@ -212,7 +214,15 @@ class TestSelectiveKVDataNPU(CustomTestCase):
         f.assert_device(self, f.before)
         # Two non-contiguous pages, two independently selected layer groups.
         f.restore(state, 0, [[-1, 15, 64, 191, 320], [64, 193, 319, 320, -1]])
+        state.wait_for_layer()
+        # The shared layer still contains the sentinel before lookahead.
+        f.assert_device(self, f.expected([(0, [0, 127, 129, 255], f.slots)]))
+        state.prefetch_layer(1)
+        state.wait_for_layer()
         f.restore(state, 2, [[65, 64], [319, 65]])
+        state.wait_for_layer()
+        state.prefetch_layer(3)
+        state.wait_for_layer()
         selected = [(layer, [0, 127, 129, 255], f.slots) for layer in (0, 1)]
         selected.extend((layer, [0, 1, 255], f.slots) for layer in (2, 3))
         f.assert_device(self, f.expected(selected))
@@ -228,10 +238,6 @@ class TestSelectiveKVDataNPU(CustomTestCase):
         f = SelectiveKVDataFixture()
         self.addCleanup(f.close)
         pool = f.pool
-        pool._layer_shard_enabled = False
-        pool.dcp_size, pool.dcp_rank = 1, 0
-
-        pool.selective_full_page_sdma = True
         components = [
             (pool.k_buffer, f.native.k),
             (pool.index_k_buffer, f.native.index_k),

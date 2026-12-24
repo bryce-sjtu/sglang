@@ -273,7 +273,6 @@ class PrefillAdder:
         # Finished prefills hold KV until decode pulls it (PD prefill).
         self.kv_awaiting_transfer = kv_awaiting_transfer
         self.new_token_ratio = new_token_ratio
-        self.num_mixed_decode_tokens = num_mixed_decode_tokens
         self.rem_input_tokens = rem_input_tokens - num_mixed_decode_tokens
         self.rem_chunk_tokens = rem_chunk_tokens
         self.dllm_config = dllm_config
@@ -348,6 +347,11 @@ class PrefillAdder:
         # Each admission must fit the batch's prefix and chunk scratch regions.
         self.kv_shard_scratch_spec = (
             self.token_to_kv_pool_allocator.shard_spec if kv_shard_size > 1 else None
+        )
+        self.allow_selective_restore = (
+            num_mixed_decode_tokens == 0
+            and dllm_config is None
+            and self.kv_shard_scratch_spec is None
         )
         self.kv_shard_block_bound_pages = 0
         self.kv_shard_chunk_pages = 0
@@ -1382,23 +1386,23 @@ class PrefillAdder:
                         )
                         return AddReqResult.NO_TOKEN
                     promised_host_hit = req.host_hit_length
-                    rollback.callback(
-                        discard_unadmitted_restore, req, self.tree_cache
+                    allow_selective = (
+                        self.allow_selective_restore
+                        and not admission.is_chunked
+                        and not has_chunked_req
+                        and req.beam_group is None
                     )
+                    if allow_selective:
+                        rollback.callback(
+                            discard_unadmitted_restore, req, self.tree_cache
+                        )
                     with self.memory_budget.load_back_scope(**load_budget):
                         loaded = self.tree_cache.init_load_back(
                             InitLoadBackParams(
                                 best_match_node=req.best_match_node,
                                 host_hit_length=req.host_hit_length,
                                 req=req,
-                                allow_selective=(
-                                    not admission.is_chunked
-                                    and not has_chunked_req
-                                    and self.num_mixed_decode_tokens == 0
-                                    and req.beam_group is None
-                                    and self.dllm_config is None
-                                    and self.kv_shard_scratch_spec is None
-                                ),
+                                allow_selective=allow_selective,
                             )
                         )
                 if loaded is None:

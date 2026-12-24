@@ -81,6 +81,7 @@ from sglang.srt.mem_cache.allocation_sizing import decode_alloc_targets
 from sglang.srt.mem_cache.allocator import BaseTokenToKVPoolAllocator
 from sglang.srt.mem_cache.base_prefix_cache import BasePrefixCache
 from sglang.srt.mem_cache.capacity import capacity_decision
+from sglang.srt.mem_cache.common import materialize_selective_kv_restores
 from sglang.srt.mem_cache.kv.advance import TrackingAdvance
 from sglang.srt.mem_cache.kv.alloc.demand import (
     window_retire_interval,
@@ -1727,12 +1728,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         self.mamba_lazy_spec_track_positions_cpu = track_positions
 
     def prepare_for_decode(self):
-        if any(req.selective_kv_restore is not None for req in self.reqs):
-            from sglang.srt.hardware_backend.npu.attention.selective_kv_restore import (
-                materialize_selective_kv_restores,
-            )
-
-            materialize_selective_kv_restores(self.reqs)
+        materialize_selective_kv_restores(self.reqs)
         self.forward_mode = ForwardMode.DECODE
         self.mamba_track_seqlens_cpu = None
         self.mamba_prefill_track_mask_cpu = None
