@@ -214,15 +214,14 @@ class TestSelectiveKVDataNPU(CustomTestCase):
         f.assert_device(self, f.before)
         # Two non-contiguous pages, two independently selected layer groups.
         f.restore(state, 0, [[-1, 15, 64, 191, 320], [64, 193, 319, 320, -1]])
-        state.wait_for_layer()
-        # The shared layer still contains the sentinel before lookahead.
-        f.assert_device(self, f.expected([(0, [0, 127, 129, 255], f.slots)]))
-        state.prefetch_layer(1)
-        state.wait_for_layer()
+        state.wait_for_layer(0)
+        # The worker may already be writing layer 1. Only read the fenced layer.
+        first = f.expected([(0, [0, 127, 129, 255], f.slots)])[0]
+        self.assertTrue(torch.equal(f.native.k[0].view(torch.uint8).cpu(), first))
+        state.wait_for_layer(1)
         f.restore(state, 2, [[65, 64], [319, 65]])
-        state.wait_for_layer()
-        state.prefetch_layer(3)
-        state.wait_for_layer()
+        state.wait_for_layer(2)
+        state.wait_for_layer(3)
         selected = [(layer, [0, 127, 129, 255], f.slots) for layer in (0, 1)]
         selected.extend((layer, [0, 1, 255], f.slots) for layer in (2, 3))
         f.assert_device(self, f.expected(selected))

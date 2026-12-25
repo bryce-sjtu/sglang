@@ -1,6 +1,7 @@
 """CPU tests for the request-owned Ascend DSA selective KV restore state."""
 
 import unittest
+from threading import Event
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -10,6 +11,7 @@ from sglang.srt.hardware_backend.npu.attention import (
     selective_kv_restore as restore_module,
 )
 from sglang.srt.mem_cache.common import materialize_selective_kv_restores
+from sglang.srt.mem_cache.selective_kv_staging import GroupTransfer, SelectiveKVStaging
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -20,7 +22,9 @@ class TestSelectiveKVRestore(CustomTestCase):
     def setUp(self):
         self.events = []
         self.host_pool = SimpleNamespace(
-            layer_num=3, load_main_rows_for_layers=self.copy_group
+            layer_num=3,
+            load_main_rows_for_layers=self.copy_group,
+            submit_main_group=self.submit_group,
         )
         entry = SimpleNamespace(host_pool=self.host_pool, device_pool=None)
         self.controller = SimpleNamespace(
@@ -60,6 +64,16 @@ class TestSelectiveKVRestore(CustomTestCase):
     def copy_group(self, host, device, layers):
         self.events.append(("copy", host.tolist(), device.tolist(), list(layers)))
         return len(host) * len(layers) * 8
+
+    def submit_group(self, host, device, layers, stream, *, timing):
+        module = SimpleNamespace(Event=lambda: self.event("row"))
+        group = GroupTransfer(layers, stream, module, 8, timing)
+        if group.timing:
+            group.timing[0].record()
+        self.copy_group(host, device, layers)
+        for layer in layers:
+            group.record(layer)
+        return group
 
     def test_component_loader_binds_the_submitted_component(self):
         from sglang.srt.mem_cache.pool_host import mla
@@ -225,8 +239,6 @@ class TestSelectiveKVRestore(CustomTestCase):
             restore_module.anchor_groups(3, lambda i: i == 0)
 
     def test_packed_rows_keep_their_bytes_across_pages(self):
-        from sglang.srt.mem_cache.selective_kv_staging import SelectiveKVStaging
-
         generator = torch.Generator().manual_seed(73)
         host = torch.randint(
             256, (2, 3, 2, 1, 656), dtype=torch.uint8, generator=generator
@@ -239,6 +251,7 @@ class TestSelectiveKVRestore(CustomTestCase):
                 expected[1, 0, 0] = host[1, 1, 1]
                 expected[1, 1, 0] = host[0, 1, 0]
                 staging = SelectiveKVStaging(host.view(dtype), device.view(dtype), 2, 3)
+                self.addCleanup(staging.close)
                 staging.copy(torch.tensor([3, 0]), torch.tensor([0, 2]), [1])
                 self.assertTrue(torch.equal(device, expected))
 
@@ -286,21 +299,18 @@ class TestSelectiveKVRestore(CustomTestCase):
         )
         topk = torch.tensor([[4, -1], [4, 6], [4, 7], [5, 7]])
         restore_module.restore_selected_main_kv(0, topk, batch)
-        copies = [entry for entry in self.events if entry[0] == "copy"]
+        self.assertIs(first._group, second._group)
+        for layer in (0, 1):
+            for state in (first, second):
+                state.wait_for_layer(layer)
+        restore_module.restore_selected_main_kv(2, topk, batch)
         self.assertEqual(
-            copies,
+            [entry for entry in self.events if entry[0] == "copy"],
             [
-                ("copy", [11, 13], [100, 102], [0]),
-                ("copy", [12, 14], [201, 203], [0]),
+                ("copy", [11, 13, 12, 14], [100, 102, 201, 203], [0, 1]),
+                ("copy", [11, 13, 12, 14], [100, 102, 201, 203], [2]),
             ],
         )
-        for state in (first, second):
-            state.wait_for_layer()
-            state.prefetch_layer(1)
-        self.assertIn(("copy", [11, 13], [100, 102], [1]), self.events)
-        self.assertIn(("copy", [12, 14], [201, 203], [1]), self.events)
-        restore_module.restore_selected_main_kv(2, topk, batch)
-        self.assertIn(("copy", [11, 13], [100, 102], [2]), self.events)
         first.release()
         second.release()
         first.release()
@@ -339,53 +349,117 @@ class TestSelectiveKVRestore(CustomTestCase):
                 restore_module.restore_selected_main_kv(0, torch.tensor(topk), batch)
                 self.assertEqual(
                     [e for e in self.events if e[0] == "copy"],
-                    [("copy", [row], [slot], [0]) for row, slot in expected],
+                    [
+                        (
+                            "copy",
+                            [row for row, _ in expected],
+                            [slot for _, slot in expected],
+                            [0, 1],
+                        )
+                    ],
                 )
                 for state in states:
                     self.assertFalse(state.materialized)
                     state.release()
 
-    def test_lookahead_fences_the_consumer_and_drains_before_fallback(self):
-        state = self.state([100, 101, 102, 103], "req", groups={0: range(3)})
-        caller = torch.cpu.current_stream()
-        h2d = self.controller.l2_transfer_engine.host_to_device_stream
+    def test_group_publishes_each_layer_after_all_its_chunks(self):
+        host = torch.arange(3 * 4 * 2 * 8, dtype=torch.uint8).view(3, 4, 2, 1, 8)
+        device = torch.zeros_like(host.transpose(0, 1).contiguous())
+        staging = SelectiveKVStaging(host, device, 2, 4, chunk_size=2)
+        self.addCleanup(staging.close)
+        sources = torch.tensor([4, 0, 1, 5, 3])
+        slots = torch.tensor([2, 4, 0, 5, 1])
+        expected = torch.zeros_like(device)
+        for src, dest in zip(sources.tolist(), slots.tolist()):
+            expected[:, dest // 2, dest % 2] = host[src // 2, :, src % 2]
+        second_layer, resume = Event(), Event()
+        copy = staging._copy_chunk
 
-        def copy(host, device, layers):
-            self.assertIs(torch.cpu.current_stream(), h2d)
-            if layers.start == 2:
+        def gated_copy(layer, rows, indices):
+            if layer == 1:
+                second_layer.set()
+                if not resume.wait(10):
+                    raise RuntimeError("Timed out waiting to resume group")
+            copy(layer, rows, indices)
+
+        with (
+            patch.object(staging, "_copy_chunk", gated_copy),
+            patch.object(
+                staging, "_upload_indices", wraps=staging._upload_indices
+            ) as upload,
+        ):
+            try:
+                group = staging.submit_group(
+                    sources, slots, range(4), torch.cpu.Stream(), timing=False
+                )
+                self.assertTrue(second_layer.wait(5))
+                self.assertTrue(group.ready[0].done())
+                self.assertFalse(group.ready[1].done())
+                group.wait(0)
+                self.assertTrue(torch.equal(device[0], expected[0]))
+                self.assertFalse(device[1:].any())
+            finally:
+                resume.set()
+            group.wait(3)
+            self.assertEqual(upload.call_count, 3)
+            self.assertTrue(torch.equal(device, expected))
+
+    def test_group_failure_drains_before_bulk_fallback(self):
+        host = torch.ones((2, 3, 2, 1, 8), dtype=torch.uint8)
+        device = torch.zeros((3, 2, 2, 1, 8), dtype=torch.uint8)
+        staging = SelectiveKVStaging(host, device, 2, 3)
+        self.addCleanup(staging.close)
+        self.host_pool.submit_main_group = staging.submit_group
+        state = self.state(range(4), "req", groups={0: range(3)}, host_rows=range(4))
+        stream = self.controller.l2_transfer_engine.host_to_device_stream
+        copy = staging._copy_chunk
+
+        def fail(layer, rows, indices):
+            if layer == 1:
                 raise RuntimeError("scatter failed")
-            return self.copy_group(host, device, layers)
+            copy(layer, rows, indices)
 
-        self.host_pool.load_main_rows_for_layers = copy
-        self.restore_group(state, 0, torch.tensor([[4, 6]]))
-        state.wait_for_layer()
-        state.prefetch_layer(1)
-        self.assertIs(torch.cpu.current_stream(), caller)
-        state.wait_for_layer()
-        self.assertEqual(
-            self.events[1:],
-            [
-                ("copy", [11, 13], [100, 102], [0]),
-                ("row", "record"),
-                ("row", "wait"),
-                ("copy", [11, 13], [100, 102], [1]),
-                ("row", "record"),
-                ("row", "wait"),
-            ],
-        )
-        with self.assertLogs(restore_module.logger, level="ERROR"):
-            state.prefetch_layer(2)
-        self.assertIs(torch.cpu.current_stream(), caller)
+        with (
+            patch.object(staging, "_copy_chunk", fail),
+            patch.object(
+                stream,
+                "synchronize",
+                create=True,  # torch.cpu.Stream has no device work to synchronize.
+                side_effect=lambda: self.events.append(("h2d", "sync")),
+            ),
+        ):
+            self.restore_group(state, 0, torch.tensor([[4, 6]]))
+            state.wait_for_layer(0)
+            self.assertFalse(state.materialized)
+            with self.assertLogs(restore_module.logger, level="ERROR"):
+                state.wait_for_layer(1)
         self.assertTrue(state.materialized)
         self.assertEqual(
             self.events[-4:],
             [
-                ("row", "sync"),
-                ("main", [11, 12, 13, 14], [100, 101, 102, 103]),
+                ("h2d", "sync"),
+                ("main", [0, 1, 2, 3], [0, 1, 2, 3]),
                 ("main", "sync"),
                 ("release", "req"),
             ],
         )
+
+    def test_early_decode_waits_for_group_and_only_fills_missing_rows(self):
+        state = self.state(range(4), "req", groups={0: range(3)})
+        self.restore_group(state, 0, torch.tensor([[-1, 3, 8]]))
+        self.assertIsNone(state._group)
+        self.restore_group(state, 0, torch.tensor([[4, 6]]))
+        state.wait_for_layer(0)
+        state.materialize()
+        self.assertEqual(
+            [entry for entry in self.events if entry[0] == "copy"],
+            [
+                ("copy", [11, 13], [0, 2], [0, 1, 2]),
+                ("copy", [12, 14], [1, 3], [0, 1, 2]),
+            ],
+        )
+        self.assertEqual(self.events.count(("row", "wait")), 2)
+        self.assertEqual(self.events[-1], ("release", "req"))
 
     def test_batch_queues_before_sync_and_releases_all_on_failure(self):
         for failure in (None, "enqueue_materialize", "finish_materialize"):
@@ -444,7 +518,6 @@ class TestSelectiveKVRestore(CustomTestCase):
             return_value=(start, self.event("row"), True),
         ):
             self.restore_group(state, 0, torch.tensor([[4, 4]]))
-            state.prefetch_layer(1)
             state.release()
             state.release()
         metrics.increment_load_back_num_tokens.assert_called_once_with(
@@ -454,7 +527,7 @@ class TestSelectiveKVRestore(CustomTestCase):
         metrics.increment_load_back_num_bytes.assert_called_once_with(
             4 * (8 + 4) + 2 * 8
         )
-        metrics.observe_load_back_duration.assert_called_once_with(0.004)
+        metrics.observe_load_back_duration.assert_called_once_with(0.002)
 
     def test_partial_pages_skip_checkpoint_and_are_freed_after_host_release(self):
         from sglang.srt.mem_cache import common

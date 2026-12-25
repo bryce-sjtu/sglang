@@ -801,15 +801,12 @@ class TestForwardDsaPrepare(CustomTestCase):
     def test_selective_prefill_queues_kv_before_query_projection(self):
         events = []
         state = SimpleNamespace(
-            prefix_start=0,
-            host_rows=torch.arange(2),
-            materialized=False,
             wait_for_index=lambda: events.append("wait index"),
-            prefetch_layer=lambda layer, mask: events.append(
-                ("submit", layer, mask.tolist())
-            ),
-            wait_for_layer=lambda: events.append("wait rows"),
+            wait_for_layer=lambda layer: events.append(("wait", layer)),
         )
+
+        def submit_group(layer, topk, batch):
+            events.append(("submit", layer))
 
         def indexer(*args):
             events.append("indexer")
@@ -819,20 +816,29 @@ class TestForwardDsaPrepare(CustomTestCase):
             events.append("project")
             return _zeros(_TOKENS, _HEADS, _KV_LORA)
 
-        self._run(
-            _module(indexer=indexer),
-            selective_kv_restores=[state],
-            extend_seq_lens_cpu=[2],
-            projection=project,
-        )
+        with patch.object(mod, "restore_selected_main_kv", submit_group):
+            self._run(
+                _module(indexer=indexer),
+                selective_kv_restores=[state],
+                extend_seq_lens_cpu=[2],
+                projection=project,
+            )
+            self._run(
+                _module(layer_id=1, skip_topk=True),
+                selective_kv_restores=[state],
+                prev_topk="shared",
+                projection=project,
+            )
         self.assertEqual(
             events,
             [
                 "wait index",
                 "indexer",
-                ("submit", 0, [True, False]),
+                ("submit", 0),
                 "project",
-                "wait rows",
+                ("wait", 0),
+                "project",
+                ("wait", 1),
             ],
         )
 
@@ -1021,17 +1027,6 @@ class TestForwardDsaCore(CustomTestCase):
             )
         return result, metadata, gather
 
-    def test_shared_layer_prefetch_starts_after_attention_output(self):
-        m = _module(next_skip_topk=True)
-        submitted = []
-        state = SimpleNamespace(
-            prefetch_layer=lambda layer: submitted.append(
-                (layer, m.o_proj.last_input is not None)
-            )
-        )
-        self._run(m, restores=[None, state])
-        self.assertEqual(submitted, [(1, True)])
-
     def test_returns_projection_without_next_topk(self):
         result, _, gather = self._run(_module())
 
@@ -1041,7 +1036,9 @@ class TestForwardDsaCore(CustomTestCase):
         gather.assert_not_called()
 
     def test_returns_topk_for_next_layer(self):
-        result, _, _ = self._run(_module(next_skip_topk=True))
+        result, _, _ = self._run(
+            _module(next_skip_topk=True), restores=[None, object()]
+        )
 
         self.assertEqual(result[1], "topk")
 

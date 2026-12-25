@@ -75,7 +75,8 @@ class SelectiveKVRestore:
         self._bytes_copied = 0
         self._timings = []
         self._last_row_copy = None
-        self._pending: tuple[range, tuple[torch.Tensor, torch.Tensor]] | None = None
+        self._group = None
+        self._group_bytes_per_layer = 0
         self._main_ready = None
         self._loaded_offsets: dict[int, torch.Tensor] = {}
         self.materialized = False
@@ -150,44 +151,45 @@ class SelectiveKVRestore:
         )
 
     def _plan_group(self, layer_id: int, mask_cpu: torch.Tensor):
-        if layer_id not in self.groups or self._pending is not None:
+        if self._group is not None:
+            self._wait_for_group()
+        if layer_id not in self.groups:
             raise RuntimeError(f"Unexpected top-k group at layer {layer_id}")
         loaded = self._loaded_offsets.get(layer_id)
         need_mask = mask_cpu if loaded is None else (mask_cpu & ~loaded)
         offsets = need_mask.nonzero(as_tuple=True)[0]
         if not offsets.numel():
-            return
-        # Only the anchor is needed now. Keep the CPU selection for the
-        # following layers, without another top-k mask or device readback.
-        self._pending = (self.groups[layer_id], self._selected_rows(offsets))
+            return None
         if loaded is None:
             self._loaded_offsets[layer_id] = mask_cpu.clone()
         else:
             loaded |= mask_cpu
+        return self._selected_rows(offsets)
 
-    def prefetch_layer(self, layer_id: int, mask_cpu: torch.Tensor | None = None):
-        """Start an anchor or advance one shared layer on the HiCache H2D stream."""
+    def _retire_group(self):
+        group = self._group
+        self._bytes_copied += self._group_bytes_per_layer * group.completed_layers
+        if group.timing and group.completed_layers == len(group.layers):
+            self._timings.append(group.timing)
+        self._group = None
+
+    def _wait_for_group(self):
+        # All layers use the same transfer stream, so the tail covers the group.
+        self._last_row_copy = self._group.wait(self._group.layers[-1])
+        self._retire_group()
+
+    def wait_for_layer(self, layer_id: int):
+        """Wait for this layer's event to be recorded, then fence attention."""
+        if self._group is None:
+            return
         try:
-            if mask_cpu is not None:
-                self._plan_group(layer_id, mask_cpu)
-            if self._pending is None:
-                return
-            layers, rows = self._pending
-            if layers.start != layer_id:
-                raise RuntimeError(f"Expected layer {layers.start}, got {layer_id}")
-            module = torch.get_device_module(self.device_slots.device)
-            copy_stream = self.controller.l2_transfer_engine.host_to_device_stream
-            with module.stream(copy_stream):
-                self._copy_main_rows(layers[:1], rows)
-            self._pending = (layers[1:], rows) if len(layers) > 1 else None
+            if layer_id == self._group.layers[-1]:
+                self._wait_for_group()
+            else:
+                self._group.wait(layer_id)
         except RuntimeError:
             logger.exception("Sparse KV row copy failed; restoring the full main KV")
             self.restore_full_main()
-
-    def wait_for_layer(self):
-        """Fence the attention stream, without blocking the CPU."""
-        if self._last_row_copy is not None:
-            self._last_row_copy.wait()
 
     def _copy_main_rows(self, layers: range, rows):
         host_pool = self.controller.mem_pool_host.anchor_entry.host_pool
@@ -210,7 +212,10 @@ class SelectiveKVRestore:
 
     def _wait_for_copies(self):
         self._index_ready.synchronize()
-        if self._last_row_copy is not None:
+        if self._group is not None:
+            self._group.synchronize()
+            self._retire_group()
+        elif self._last_row_copy is not None:
             self._last_row_copy.synchronize()
 
     def enqueue_materialize(self):
@@ -218,13 +223,12 @@ class SelectiveKVRestore:
         if self.materialized or self._main_ready is not None:
             return
         self._index_ready.wait()
-        self.wait_for_layer()
         try:
-            # A group mask covers the whole group, including any lookahead
-            # still outstanding if prefill stopped partway through a group.
-            if self._pending is not None:
-                self._copy_main_rows(*self._pending)
-                self._pending = None
+            # Prefill may have stopped before consuming all shared layers.
+            if self._group is not None:
+                self._wait_for_group()
+            elif self._last_row_copy is not None:
+                self._last_row_copy.wait()
             for layer_id, layers in self.groups.items():
                 loaded = self._loaded_offsets.get(layer_id)
                 if loaded is None:
@@ -272,7 +276,6 @@ class SelectiveKVRestore:
             self._wait_for_copies()
         self._release_host()
         self._release_host = None
-        self._pending = None
         if self._metrics is not None:
             from sglang.srt.mem_cache.hicache_storage import PoolName
 
@@ -333,8 +336,39 @@ def restore_selected_main_kv(layer_id, topk, forward_batch):
 
     combined = masks[0] if len(masks) == 1 else torch.cat(masks)
     cpu_masks = combined.cpu().split([len(state.host_rows) for state in pending])
-    for state, mask in zip(pending, cpu_masks):
-        state.prefetch_layer(layer_id, mask)
+
+    # Batch requests by layer so their first layers can all run as soon as
+    # the first event is ready, even for long index-sharing groups.
+    try:
+        plans = []
+        for state, mask in zip(pending, cpu_masks):
+            rows = state._plan_group(layer_id, mask)
+            if rows is not None:
+                plans.append((state, *rows))
+        if not plans:
+            return
+        first, host, slots = plans[0]
+        if len(plans) > 1:
+            host = torch.cat([rows for _, rows, _ in plans])
+            slots = torch.cat([dest for _, _, dest in plans])
+        pool = first.controller.mem_pool_host.anchor_entry.host_pool
+        stream = first.controller.l2_transfer_engine.host_to_device_stream
+        group = pool.submit_main_group(
+            host,
+            slots,
+            first.groups[layer_id],
+            stream,
+            timing=first._metrics is not None,
+        )
+        for state, rows, _ in plans:
+            state._group = group
+            state._group_bytes_per_layer = len(rows) * group.row_bytes
+    except RuntimeError:
+        logger.exception(
+            "Sparse KV group submission failed; restoring the full main KV"
+        )
+        for state in pending:
+            state.restore_full_main()
 
 
 def configure_selective_restore(cache):

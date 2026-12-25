@@ -982,6 +982,11 @@ class MLATokenToKVPoolHost(HiSparseHostPoolMixin, HostKVCache):
             self.k_buffer, native.k, self.page_size, self.layer_num
         )
 
+    def submit_main_group(self, host_rows, device_slots, layers, stream, *, timing):
+        return self._selective_staging.submit_group(
+            host_rows, device_slots, layers, stream, timing=timing
+        )
+
     def load_main_rows_for_layers(self, host_rows, device_slots, layer_ids):
         return self._selective_staging.copy(host_rows, device_slots, layer_ids)
 
