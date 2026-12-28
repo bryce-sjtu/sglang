@@ -205,6 +205,7 @@ class SelectiveKVDataFixture:
 
 
 @unittest.skipUnless(is_npu(), "Requires a real Ascend NPU")
+@patch.dict(os.environ, {"SGLANG_HICACHE_HOST_MEM_BACKEND": "none"})
 class TestSelectiveKVDataNPU(CustomTestCase):
     def test_prefill_and_decode_match_host_bytes(self):
         f = SelectiveKVDataFixture()
@@ -262,21 +263,20 @@ class TestSelectiveKVDataNPU(CustomTestCase):
             expected.append((host_ref, device_ref))
 
         controller = SimpleNamespace(io_backend="kernel_ascend", device=f.device)
-        with patch.dict(os.environ, {"SGLANG_HICACHE_HOST_MEM_BACKEND": "none"}):
-            h, d = HiCacheController.move_indices(
-                controller, f.host_rows, f.slots.to(f.device)
-            )
-            transfers = [L2Transfer(pool, None, h, d)]
-            engine = f.controller.l2_transfer_engine
-            engine.submit_device_to_host(transfers).finish_event.synchronize()
-            for (host, device), (host_ref, _) in zip(components, expected):
-                self.assertTrue(torch.equal(host.view(torch.uint8), host_ref))
-                device.view(torch.uint8).zero_()
-            engine.submit_host_to_device(
-                transfers, transfer_layer_id_max=f.layers
-            ).finish_event.synchronize()
-            for (_, device), (_, device_ref) in zip(components, expected):
-                self.assertTrue(torch.equal(device.view(torch.uint8).cpu(), device_ref))
+        h, d = HiCacheController.move_indices(
+            controller, f.host_rows, f.slots.to(f.device)
+        )
+        transfers = [L2Transfer(pool, None, h, d)]
+        engine = f.controller.l2_transfer_engine
+        engine.submit_device_to_host(transfers).finish_event.synchronize()
+        for (host, device), (host_ref, _) in zip(components, expected):
+            self.assertTrue(torch.equal(host.view(torch.uint8), host_ref))
+            device.view(torch.uint8).zero_()
+        engine.submit_host_to_device(
+            transfers, transfer_layer_id_max=f.layers
+        ).finish_event.synchronize()
+        for (_, device), (_, device_ref) in zip(components, expected):
+            self.assertTrue(torch.equal(device.view(torch.uint8).cpu(), device_ref))
 
 
 if __name__ == "__main__":

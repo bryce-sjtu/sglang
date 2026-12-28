@@ -3,9 +3,10 @@
 torch pin_memory buffers are only reachable by the SDMA engine; AIV kernels
 (e.g. kv_exchange) can only de-reference host VAs that were mapped into the
 device VA space first. SGLANG_HICACHE_HOST_MEM_BACKEND selects the backend
-(a NpuHostMemoryBackend subclass resolved by get_host_memory_backend()); ACL
-is used when the variable is unset:
+(a NpuHostMemoryBackend subclass resolved by get_host_memory_backend()).
+Selective restore uses pinned memory. Other configurations default to ACL.
 
+- ``none``: ordinary pinned memory for SDMA, without a device mapping.
 - ``memfabric`` (MemfabricHostMemoryBackend): a MemFabric ``Offload``
   instance owns the host pool; ``pool.initialize`` reserves and
   pre-registers the whole DRAM range and ``pool.empty`` hands out blocks.
@@ -48,8 +49,15 @@ _MEMFABRIC_GB = 1024**3
 
 
 def host_memory_backend() -> str:
-    """Use ACL by default; honor an explicitly selected host-memory backend."""
-    return (os.environ.get("SGLANG_HICACHE_HOST_MEM_BACKEND") or "acl").lower()
+    """Resolve the backend before allocating or registering any host pages."""
+    backend = os.environ.get("SGLANG_HICACHE_HOST_MEM_BACKEND", "").lower()
+    if envs.SGLANG_ENABLE_NPU_HICACHE_SELECTIVE_RESTORE.get():
+        if backend and backend != "none":
+            raise ValueError(
+                "Selective restore requires SGLANG_HICACHE_HOST_MEM_BACKEND=none"
+            )
+        return "none"
+    return backend or "acl"
 
 
 def memfabric_host_memory_enabled() -> bool:
@@ -307,7 +315,7 @@ _backend: NpuHostMemoryBackend | None = None
 def get_host_memory_backend() -> NpuHostMemoryBackend | None:
     """Return the backend selected by SGLANG_HICACHE_HOST_MEM_BACKEND.
 
-    ACL is the default. The instance is cached, so the selection and the
+    The instance is cached, so the selection and the
     MemFabric entity state are process-wide singletons.
     """
     global _backend

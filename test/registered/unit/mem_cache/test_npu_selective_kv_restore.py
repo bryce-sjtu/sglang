@@ -1,5 +1,6 @@
 """CPU tests for the request-owned Ascend DSA selective KV restore state."""
 
+import os
 import unittest
 from threading import Event
 from types import SimpleNamespace
@@ -80,14 +81,69 @@ class TestSelectiveKVRestore(CustomTestCase):
 
         pool = Mock()
         host, device = torch.tensor([128]), torch.tensor([256])
-        with patch.object(mla, "TransferDirection", create=True) as direction:
+        with (
+            patch.object(mla, "TransferDirection", create=True) as direction,
+            patch.object(mla, "transfer_pages") as copy,
+        ):
             for component in ("index", "main"):
                 source = mla.MLAComponentSource(pool, component)
                 load = source.make_host_to_device_layer_loader()
                 load(None, host, device, 0, "kernel_ascend", is_draft=False)
-                pool._transfer_selective_pool_pages.assert_called_with(
-                    host, device, direction.H2D, component
+                copy.assert_called_with(pool, host, device, direction.H2D, component)
+
+    def test_selective_uses_unmapped_host_pages_before_allocation(self):
+        from sglang.srt.mem_cache.pool_host.npu_host_memory import host_memory_backend
+
+        with patch.dict(os.environ, SGLANG_ENABLE_NPU_HICACHE_SELECTIVE_RESTORE="1"):
+            os.environ.pop("SGLANG_HICACHE_HOST_MEM_BACKEND", None)
+            self.assertEqual(host_memory_backend(), "none")
+            os.environ["SGLANG_HICACHE_HOST_MEM_BACKEND"] = "acl"
+            with self.assertRaisesRegex(ValueError, "BACKEND=none"):
+                host_memory_backend()
+            os.environ["SGLANG_ENABLE_NPU_HICACHE_SELECTIVE_RESTORE"] = "0"
+            self.assertEqual(host_memory_backend(), "acl")
+
+    @patch.dict(os.environ, SGLANG_HICACHE_HOST_MEM_BACKEND="none")
+    def test_sdma_keeps_packed_scales_and_component_boundaries(self):
+        from sglang.srt.mem_cache.pool_host import mla_sdma
+
+        scales = torch.zeros(2, 3, 128, 1, 2, 2, dtype=torch.uint8)
+        native = SimpleNamespace(
+            k=torch.empty(4, 3, 128, 1, 8),
+            v=torch.empty(0),
+            index_k=torch.empty(2, 3, 128, 1, 4),
+            index_scales=scales,
+        )
+        pool = SimpleNamespace(
+            _native_buffers=native,
+            page_size=128,
+            layout="page_first_kv_split",
+            pin_memory=True,
+            k_buffer=native.k.transpose(0, 1).contiguous(),
+            v_buffer=native.v,
+            index_k_buffer=native.index_k.transpose(0, 1).contiguous(),
+            index_k_scale_buffer=scales.transpose(0, 1).contiguous(),
+        )
+        idx = torch.arange(128)
+        with patch.object(mla_sdma, "transfer_kv_dim_exchange", create=True) as op:
+            for component in ("full", "index", "main"):
+                mla_sdma.transfer_pages(pool, idx, idx, "H2D", component)
+                kw = op.call_args.kwargs
+                self.assertEqual(kw["impl"], "aclrt")
+                self.assertIs(
+                    kw["device_k"], native.index_k if component == "index" else native.k
                 )
+                self.assertIs(
+                    kw["device_index_k"],
+                    native.index_k if component == "full" else None,
+                )
+                if component == "main":
+                    self.assertIsNone(kw["device_index_k_scale"])
+                else:
+                    self.assertEqual(
+                        kw["device_index_k_scale"].data_ptr(), scales.data_ptr()
+                    )
+                    self.assertEqual(kw["host_index_k_scale"].shape, (3, 2, 128, 1, 4))
 
     def restore_group(self, state, layer, topk):
         restore_module.restore_selected_main_kv(
