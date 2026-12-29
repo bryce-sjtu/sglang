@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from functools import partial
 from typing import Callable
 
 import torch
@@ -79,6 +80,7 @@ class SelectiveKVRestore:
         self._group_bytes_per_layer = 0
         self._main_ready = None
         self._loaded_offsets: dict[int, torch.Tensor] = {}
+        self._mask_buffer = None
         self.materialized = False
         self._index_ready = self._submit_component("index")
 
@@ -143,6 +145,25 @@ class SelectiveKVRestore:
 
     def wait_for_index(self):
         self._index_ready.wait()
+
+    def _download_mask(self, mask):
+        """Queue one D2H per batch without draining the forward stream."""
+        if mask.device.type == "cpu":
+            return mask, None
+        # Only one mask is in flight per forward. _plan_group keeps its own
+        # bitmap, so the next anchor can reuse this pinned destination.
+        if self._mask_buffer is None or self._mask_buffer.numel() < mask.numel():
+            self._mask_buffer = torch.empty_like(mask, device="cpu", pin_memory=True)
+        dest = self._mask_buffer[: mask.numel()]
+        module = torch.get_device_module(mask.device)
+        stream = self.controller.l2_transfer_engine.index_stream
+        stream.wait_stream(module.current_stream())
+        with module.stream(stream):
+            mask.record_stream(stream)
+            dest.copy_(mask, non_blocking=True)
+            ready = module.Event()
+            ready.record()
+        return dest, ready
 
     def _selected_rows(self, offsets):
         return (
@@ -291,7 +312,8 @@ class SelectiveKVRestore:
                 self._metrics.observe_load_back_duration(duration_ms / 1000)
 
 
-def restore_selected_main_kv(layer_id, topk, forward_batch):
+def restore_selected_main_kv(layer_id, topk, forward_batch, *, defer=False):
+    """When deferred, return the submission to run after issuing independent Q work."""
     states = forward_batch.selective_kv_restores
     if states is None:
         return
@@ -335,7 +357,16 @@ def restore_selected_main_kv(layer_id, topk, forward_batch):
         return
 
     combined = masks[0] if len(masks) == 1 else torch.cat(masks)
-    cpu_masks = combined.cpu().split([len(state.host_rows) for state in pending])
+    cpu_mask, ready = pending[0]._download_mask(combined)
+    if defer:
+        return partial(_submit_rows, layer_id, pending, cpu_mask, ready)
+    _submit_rows(layer_id, pending, cpu_mask, ready)
+
+
+def _submit_rows(layer_id, pending, cpu_mask, ready):
+    if ready is not None:
+        ready.synchronize()
+    cpu_masks = cpu_mask.split([len(state.host_rows) for state in pending])
 
     # Batch requests by layer so their first layers can all run as soon as
     # the first event is ready, even for long index-sharing groups.

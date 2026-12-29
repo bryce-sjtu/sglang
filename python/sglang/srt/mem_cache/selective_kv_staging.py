@@ -9,6 +9,8 @@ import torch
 
 from sglang.srt.utils.device import is_pin_memory_available
 
+DEFAULT_CHUNK_SIZE = 16384
+
 
 class GroupTransfer:
     """One submission for a whole top-k group, shared by its batch."""
@@ -65,7 +67,9 @@ class GroupTransfer:
 
 
 class SelectiveKVStaging:
-    def __init__(self, host, device, page_size, layer_count, chunk_size=4096):
+    def __init__(
+        self, host, device, page_size, layer_count, chunk_size=DEFAULT_CHUNK_SIZE
+    ):
         self.host = host.view(-1, host.shape[-1]).view(torch.uint8)
         self.device = device
         self.page_size = page_size
@@ -133,33 +137,42 @@ class SelectiveKVStaging:
             base += host_rows % self.page_size
             chunks = base.split(self.chunk_size)
             slots = device_slots.split(self.chunk_size)
+            # Allocated on the consuming stream. Reuse only inside this group:
+            # decode completion may run on a different stream from prefill.
+            scratch = torch.empty(
+                (min(len(base), self.chunk_size), width),
+                dtype=torch.uint8,
+                device=self.device.device,
+            )
             # Keep one device index vector per chunk for the entire group.
             indices = []
             for layer in layers:
                 for i, rows in enumerate(chunks):
                     if layer == layers[0]:
                         indices.append(self._upload_indices(slots[i]))
-                    self._copy_chunk(layer, rows, indices[i])
+                    self._copy_chunk(layer, rows, indices[i], scratch)
                 if on_layer_done is not None:
                     on_layer_done(layer)
         return len(host_rows) * len(layers) * width
 
-    def _copy_chunk(self, layer, base, indices):
+    def _copy_chunk(self, layer, base, indices, scratch):
         n, width = len(base), self.rows.shape[-1]
         row_slot = self.row_cursor % 2
         self.row_cursor += 1
         row_done = self._acquire(self.row_done, row_slot)
         try:
+            # Shift the view, not every selected index, for the next layer.
             torch.index_select(
-                self.host,
+                self.host[layer * self.page_size :],
                 0,
-                base + layer * self.page_size,
+                base,
                 out=self.rows[row_slot, :n],
             )
-            values = self.rows[row_slot, :n].to(self.device.device, non_blocking=True)
+            values = scratch[:n]
+            values.copy_(self.rows[row_slot, :n], non_blocking=True)
         finally:
             # Only H2D reads the pinned slot. CPU gather can reuse it
-            # while the device scatters from its own temporary tensor.
+            # while the device scatters from scratch on the same stream.
             if row_done is not None:
                 row_done.record()
         self.device[layer].view(torch.uint8).view(-1, width).index_copy_(

@@ -448,6 +448,7 @@ def forward_dsa_prepare_npu(
 ):
     dynamic_scale = None
     restores = forward_batch.selective_kv_restores
+    submit_rows = None
     # Resolved here so the core can read the cached plan back.
     get_dsa_token_shard_plan(forward_batch)
     # Prime the first packed prefix before QKV and indexer work is issued.
@@ -585,7 +586,9 @@ def forward_dsa_prepare_npu(
             dynamic_scale,
         )
         if restores is not None:
-            restore_selected_main_kv(m.layer_id, topk_indices, forward_batch)
+            submit_rows = restore_selected_main_kv(
+                m.layer_id, topk_indices, forward_batch, defer=True
+            )
         # DSA layers that skip the indexer reuse ``prev_topk_indices``. Remap
         # only when a fresh global top-k is produced so shared-index layers do
         # not repeat the same DCP partitioning work.
@@ -600,10 +603,11 @@ def forward_dsa_prepare_npu(
         topk_indices = prev_topk_indices
 
     if restores is not None:
-        # The query projection is independent of the selected prefix rows.
-        # Let it run while H2D and scatter complete, then fence attention.
+        # Issue the independent projection before waiting for the CPU mask.
         if not mla_preprocess_used:
             q_nope_out = batch_matmul_transpose(q_nope, w_kc, impl="torch_npu")
+        if submit_rows is not None:
+            submit_rows()
         for state in restores:
             if state is not None:
                 state.wait_for_layer(m.layer_id)

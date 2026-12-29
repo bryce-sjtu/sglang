@@ -154,13 +154,15 @@ class SelectiveKVDataFixture:
 
     def restore(self, state, anchor, indices):
         topk = torch.tensor(indices, dtype=torch.int32, device=self.device)
-        restore_selected_main_kv(
+        submit = restore_selected_main_kv(
             anchor,
             topk,
             SimpleNamespace(
                 selective_kv_restores=[state], extend_seq_lens_cpu=[len(indices)]
             ),
+            defer=True,
         )
+        submit()
 
     def expected(self, loaded):
         """Build the whole-device oracle without staging's flattened address math."""

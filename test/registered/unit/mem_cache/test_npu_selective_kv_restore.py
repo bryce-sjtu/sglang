@@ -311,6 +311,26 @@ class TestSelectiveKVRestore(CustomTestCase):
                 staging.copy(torch.tensor([3, 0]), torch.tensor([0, 2]), [1])
                 self.assertTrue(torch.equal(device, expected))
 
+    def test_deferred_mask_waits_before_read_and_keeps_previous_selection(self):
+        state = self.state(range(4), "deferred")
+        batch = SimpleNamespace(selective_kv_restores=[state], extend_seq_lens_cpu=[1])
+        mask = torch.zeros(4, dtype=torch.bool)
+        ready = Mock()
+        ready.synchronize.side_effect = lambda: mask.__setitem__(1, True)
+        with patch.object(state, "_download_mask", return_value=(mask, ready)):
+            submit = restore_module.restore_selected_main_kv(
+                0, torch.tensor([[5]]), batch, defer=True
+            )
+            ready.synchronize.assert_not_called()
+            self.assertIsNone(state._group)
+            submit()
+        ready.synchronize.assert_called_once()
+        mask.zero_()
+        state.wait_for_layer(1)
+        self.assertEqual(state._loaded_offsets[0].tolist(), [False, True, False, False])
+        self.assertIn(("copy", [12], [1], [0, 1]), self.events)
+        state.release()
+
     def test_each_layer_loads_its_query_union_and_completes_history_for_decode(self):
         groups = restore_module.anchor_groups(2, lambda _: False)
         state = self.state([100, 101, 102, 103], "req", groups=groups)
@@ -431,12 +451,15 @@ class TestSelectiveKVRestore(CustomTestCase):
         second_layer, resume = Event(), Event()
         copy = staging._copy_chunk
 
-        def gated_copy(layer, rows, indices):
+        buffers = set()
+
+        def gated_copy(layer, rows, indices, scratch):
+            buffers.add(scratch.data_ptr())
             if layer == 1:
                 second_layer.set()
                 if not resume.wait(10):
                     raise RuntimeError("Timed out waiting to resume group")
-            copy(layer, rows, indices)
+            copy(layer, rows, indices, scratch)
 
         with (
             patch.object(staging, "_copy_chunk", gated_copy),
@@ -458,6 +481,7 @@ class TestSelectiveKVRestore(CustomTestCase):
                 resume.set()
             group.wait(3)
             self.assertEqual(upload.call_count, 3)
+            self.assertEqual(len(buffers), 1)
             self.assertTrue(torch.equal(device, expected))
 
     def test_group_failure_drains_before_bulk_fallback(self):
@@ -470,10 +494,10 @@ class TestSelectiveKVRestore(CustomTestCase):
         stream = self.controller.l2_transfer_engine.host_to_device_stream
         copy = staging._copy_chunk
 
-        def fail(layer, rows, indices):
+        def fail(layer, rows, indices, scratch):
             if layer == 1:
                 raise RuntimeError("scatter failed")
-            copy(layer, rows, indices)
+            copy(layer, rows, indices, scratch)
 
         with (
             patch.object(staging, "_copy_chunk", fail),
